@@ -21,8 +21,21 @@ import {
 } from "@infrastructure/Eventing/index.js";
 import { dispatchEvent } from "@application/EventConsumer/dispatchEvent.js";
 import { createJwksCache } from "@infrastructure/AuthzClient/jwks.js";
+import { createServiceTokenMinter } from "@infrastructure/AuthzClient/serviceToken.js";
+import { createScheduleDoseClient } from "@infrastructure/ScheduleDoseClient/index.js";
+import { createCareClient } from "@infrastructure/CareClient/index.js";
+import { createIdentityClient } from "@infrastructure/IdentityClient/index.js";
+import { createMedicineClient } from "@infrastructure/MedicineClient/index.js";
+import { createPushProviderClient } from "@infrastructure/PushProviderClient/index.js";
 import {
+  buildReminderPayload,
+  sendOptionsFor,
+} from "@infrastructure/PushProviderClient/index.js";
+import { createReminderEngine } from "@application/ReminderEngine/reminderEngine.js";
+import {
+  createDedupRepo,
   createFeedRowsRepo,
+  createLedgerRepo,
   createPrefsRepo,
   createPushSubsRepo,
 } from "@infrastructure/Persistence/repositories.js";
@@ -130,6 +143,16 @@ export interface BuiltApp {
   db: Db;
   metrics: MetricsImpl;
   consumer?: ConsumerHandle;
+  reminderTickRunOnce: (now?: Date) => Promise<{
+    polled: number;
+    doses: number;
+    pushesSent: number;
+    pushesPruned: number;
+    emailsSent: number;
+    skipped: number;
+    errors: number;
+  }>;
+  identityDirectory: ReturnType<typeof createIdentityClient>;
   close: () => Promise<void>;
 }
 
@@ -197,8 +220,85 @@ export async function buildApp(deps: AppDeps): Promise<BuiltApp> {
     broker: deps.brokerQueryable,
   });
 
-  // Outbound service-JWT minter + ledger/dedup repos are instantiated by the
-  // reminder engine / event reactions in tickets 20/21.
+  // Outbound service-JWT minter + reminder engine wiring (ticket 20).
+  const mintToken = createServiceTokenMinter(config.servicePrivateKey);
+  const identityBaseUrl = new URL(config.identityJwksUrl).origin;
+  const scheduleDose = createScheduleDoseClient({
+    baseUrl: config.scheduleDoseBaseUrl,
+    mintToken,
+    fetchImpl: deps.fetchImpl,
+  });
+  const care = createCareClient({
+    baseUrl: config.careBaseUrl,
+    mintToken,
+    fetchImpl: deps.fetchImpl,
+  });
+  const identity = createIdentityClient({
+    baseUrl: identityBaseUrl,
+    mintToken,
+    fetchImpl: deps.fetchImpl,
+    ttlMs: config.directoryCacheTtlMs,
+  });
+  const medicine = createMedicineClient({
+    baseUrl: config.medicineBaseUrl,
+    mintToken,
+    fetchImpl: deps.fetchImpl,
+  });
+  const pushProvider = createPushProviderClient({
+    vapid: {
+      publicKey: config.vapidPublicKey,
+      privateKey: config.vapidPrivateKey,
+      subject: config.vapidSubject,
+    },
+    allowlist: config.pushEndpointAllowlist,
+  });
+  const engine = createReminderEngine({
+    scheduleDose,
+    care,
+    identity,
+    medicine,
+    pushSubs: {
+      db: deps.db,
+      pushSubs,
+      allowlist: config.pushEndpointAllowlist,
+      metrics,
+    },
+    ledger: {
+      db: deps.db,
+      ledger: createLedgerRepo(),
+      dedup: createDedupRepo(),
+    },
+    push: {
+      buildReminderPayload,
+      sendPush: (sub, payload, opts) => pushProvider.sendPush(sub, payload, opts),
+      optionsFor: sendOptionsFor,
+    },
+    metrics,
+    logger: {
+      warn: (m, meta) => app.log.warn({ meta }, m),
+      error: (m, meta) => app.log.error({ meta }, m),
+    },
+  });
+  let tickRunning = false;
+  const reminderTickRunOnce = async (now = new Date()) => {
+    if (tickRunning) {
+      return {
+        polled: 0,
+        doses: 0,
+        pushesSent: 0,
+        pushesPruned: 0,
+        emailsSent: 0,
+        skipped: 0,
+        errors: 0,
+      };
+    }
+    tickRunning = true;
+    try {
+      return await engine.runReminderTick(now);
+    } finally {
+      tickRunning = false;
+    }
+  };
 
   const workerLogger = {
     error: (m: string, meta?: Record<string, unknown>) =>
@@ -219,6 +319,8 @@ export async function buildApp(deps: AppDeps): Promise<BuiltApp> {
     db: deps.db,
     metrics,
     consumer,
+    reminderTickRunOnce,
+    identityDirectory: identity,
     close: async () => {
       if (consumer) await consumer.stop();
       await app.close();

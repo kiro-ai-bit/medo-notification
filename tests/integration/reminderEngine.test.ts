@@ -60,6 +60,8 @@ async function setup(overrides: Partial<ReminderEngineDeps> = {}) {
   await migratePglite(db as never, { migrationsFolder: MIGRATIONS });
   const pushSubs = createPushSubsRepo();
   const sent: Sent[] = [];
+  const emails: { to: string; subject: string }[] = [];
+  let emailOk = true;
   let sendResult: { status: "ok" | "prune" | "retryExhausted" | "error" } = {
     status: "ok",
   };
@@ -112,6 +114,13 @@ async function setup(overrides: Partial<ReminderEngineDeps> = {}) {
         topic: `dose-${doseId}-${w}`,
       }),
     },
+    email: {
+      sendEmail: async (msg: { to: string; subject: string }) => {
+        if (!emailOk) return { sent: false as const, error: "down" };
+        emails.push({ to: msg.to, subject: msg.subject });
+        return { sent: true as const };
+      },
+    },
     metrics,
     logger: silentLog,
     ...overrides,
@@ -132,8 +141,12 @@ async function setup(overrides: Partial<ReminderEngineDeps> = {}) {
     db,
     engine,
     sent,
+    emails,
     addSub,
     subCount,
+    setEmailOk: (v: boolean) => {
+      emailOk = v;
+    },
     setSendResult: (r: typeof sendResult) => {
       sendResult = r;
     },
@@ -198,7 +211,8 @@ describe("runReminderTick dedup + prune + failures", () => {
   it("prune result deletes subscription, no ledger send counted", async () => {
     const { engine, addSub, subCount, setSendResult, pg } = await setup({
       scheduleDose: {
-        listDueDoses: async (w: DueWindow) => (w === "on-time" ? [dose(D1)] : []),
+        listDueDoses: async (w: DueWindow) =>
+          w === "on-time" ? [dose(D1)] : [],
       },
     });
     await addSub(PATIENT, "p");
@@ -278,7 +292,8 @@ describe("runReminderTick dedup + prune + failures", () => {
   it("directory failure does not block push", async () => {
     const { engine, addSub, sent, pg } = await setup({
       scheduleDose: {
-        listDueDoses: async (w: DueWindow) => (w === "on-time" ? [dose(D1)] : []),
+        listDueDoses: async (w: DueWindow) =>
+          w === "on-time" ? [dose(D1)] : [],
       },
       identity: {
         getUser: async () => {
@@ -290,6 +305,93 @@ describe("runReminderTick dedup + prune + failures", () => {
     const report = await engine.runReminderTick(NOW);
     expect(report.pushesSent).toBe(1);
     expect(sent).toHaveLength(1);
+    await pg.close();
+  });
+});
+
+describe("email fallback (§8.5)", () => {
+  const links = {
+    listActiveLinks: async () => [{ linkId: "l1", caregiverId: CG1 }],
+  };
+
+  it("late window → seq1 email to patient + caregiver (non-mutable)", async () => {
+    const { engine, emails, pg } = await setup({
+      scheduleDose: {
+        listDueDoses: async (w: DueWindow) => (w === "late" ? [dose(D1)] : []),
+      },
+      care: links,
+    });
+    const report = await engine.runReminderTick(NOW);
+    expect(report.emailsSent).toBe(2);
+    expect(emails).toHaveLength(2);
+    expect(emails[0].subject).toContain("medicine");
+    await pg.close();
+  });
+
+  it("early/on-time/hourly → no fallback emails", async () => {
+    const { engine, emails, pg } = await setup({
+      scheduleDose: {
+        listDueDoses: async (w: DueWindow) =>
+          w === "early" || w === "on-time" || w === "hourly" ? [dose(D1)] : [],
+      },
+      care: links,
+    });
+    await engine.runReminderTick(NOW);
+    expect(emails).toHaveLength(0);
+    await pg.close();
+  });
+
+  it("missed-lock → seq2 same tick; re-tick dedup; max 2/dose enforced", async () => {
+    const { engine, emails, pg } = await setup({
+      scheduleDose: {
+        listDueDoses: async (w: DueWindow) =>
+          w === "late" || w === "missed-lock" ? [dose(D1)] : [],
+      },
+      care: links,
+    });
+    await engine.runReminderTick(NOW); // late seq1 + missed-lock seq2 ×2 recipients
+    expect(emails).toHaveLength(4);
+    await engine.runReminderTick(NOW); // dedup — nothing new
+    expect(emails).toHaveLength(4);
+    await pg.close();
+  });
+
+  it("unresolvable email → skipped, others still send", async () => {
+    const { engine, emails, pg } = await setup({
+      scheduleDose: {
+        listDueDoses: async (w: DueWindow) => (w === "late" ? [dose(D1)] : []),
+      },
+      care: links,
+      identity: {
+        getUser: async (id: string) => ({
+          id,
+          displayName: "U",
+          role: "Patient",
+          ...(id === PATIENT ? { email: "p@x.com" } : {}),
+        }),
+      },
+    });
+    const report = await engine.runReminderTick(NOW);
+    expect(report.emailsSent).toBe(1);
+    expect(emails[0].to).toBe("p@x.com");
+    await pg.close();
+  });
+
+  it("Resend failure → fail-open, no ledger row, counted error", async () => {
+    const { engine, setEmailOk, pg } = await setup({
+      scheduleDose: {
+        listDueDoses: async (w: DueWindow) => (w === "late" ? [dose(D1)] : []),
+      },
+      care: links,
+    });
+    setEmailOk(false);
+    const report = await engine.runReminderTick(NOW);
+    expect(report.emailsSent).toBe(0);
+    expect(report.errors).toBe(2);
+    const ledger = await pg.query<{ c: number }>(
+      `SELECT count(*)::int c FROM delivery_ledger WHERE channel='email'`,
+    );
+    expect(ledger.rows[0].c).toBe(0);
     await pg.close();
   });
 });

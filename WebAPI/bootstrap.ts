@@ -19,7 +19,10 @@ import {
   ensureNotificationEventing,
   startNotificationConsumer,
 } from "@infrastructure/Eventing/index.js";
-import { dispatchEvent } from "@application/EventConsumer/dispatchEvent.js";
+import {
+  dispatchEvent,
+  type ConsumerDeps,
+} from "@application/EventConsumer/dispatchEvent.js";
 import { createJwksCache } from "@infrastructure/AuthzClient/jwks.js";
 import { createServiceTokenMinter } from "@infrastructure/AuthzClient/serviceToken.js";
 import { createScheduleDoseClient } from "@infrastructure/ScheduleDoseClient/index.js";
@@ -32,6 +35,15 @@ import {
   sendOptionsFor,
 } from "@infrastructure/PushProviderClient/index.js";
 import { createReminderEngine } from "@application/ReminderEngine/reminderEngine.js";
+import { createEmailProviderClient } from "@infrastructure/EmailProviderClient/index.js";
+import {
+  registerJobs,
+  type JobsHandle,
+  type JobName,
+} from "@application/Jobs/registerJobs.js";
+import { runFeedRetention } from "@application/Jobs/feedRetention.js";
+import { runPushOrphanPurge } from "@application/Jobs/pushOrphanPurge.js";
+import { runBrokerWatchdog } from "@application/Jobs/brokerWatchdog.js";
 import {
   createDedupRepo,
   createFeedRowsRepo,
@@ -153,6 +165,8 @@ export interface BuiltApp {
     errors: number;
   }>;
   identityDirectory: ReturnType<typeof createIdentityClient>;
+  jobs: JobsHandle;
+  jobRunOnce: (job: JobName, now?: Date) => Promise<unknown>;
   close: () => Promise<void>;
 }
 
@@ -252,27 +266,43 @@ export async function buildApp(deps: AppDeps): Promise<BuiltApp> {
     },
     allowlist: config.pushEndpointAllowlist,
   });
+  const email = createEmailProviderClient({
+    apiKey: config.resendApiKey,
+    from: config.emailFrom,
+    metrics,
+    onError: (msg, meta) => {
+      if (config.sentryDsn) {
+        Sentry.captureMessage(msg, { level: "warning", extra: meta });
+      }
+    },
+  });
+  const pushSubsDeps = {
+    db: deps.db,
+    pushSubs,
+    allowlist: config.pushEndpointAllowlist,
+    metrics,
+  };
+  const ledgerDeps = {
+    db: deps.db,
+    ledger: createLedgerRepo(),
+    dedup: createDedupRepo(),
+  };
+  const feedDeps = { db: deps.db, feedRows, metrics };
+  const prefsDeps = { db: deps.db, prefs, metrics };
   const engine = createReminderEngine({
     scheduleDose,
     care,
     identity,
     medicine,
-    pushSubs: {
-      db: deps.db,
-      pushSubs,
-      allowlist: config.pushEndpointAllowlist,
-      metrics,
-    },
-    ledger: {
-      db: deps.db,
-      ledger: createLedgerRepo(),
-      dedup: createDedupRepo(),
-    },
+    pushSubs: pushSubsDeps,
+    ledger: ledgerDeps,
     push: {
       buildReminderPayload,
-      sendPush: (sub, payload, opts) => pushProvider.sendPush(sub, payload, opts),
+      sendPush: (sub, payload, opts) =>
+        pushProvider.sendPush(sub, payload, opts),
       optionsFor: sendOptionsFor,
     },
+    email,
     metrics,
     logger: {
       warn: (m, meta) => app.log.warn({ meta }, m),
@@ -304,24 +334,92 @@ export async function buildApp(deps: AppDeps): Promise<BuiltApp> {
     error: (m: string, meta?: Record<string, unknown>) =>
       app.log.error({ meta }, m),
   };
+  const consumerDeps: ConsumerDeps = {
+    db: deps.db,
+    metrics,
+    logger: {
+      warn: (m: string, meta?: Record<string, unknown>) =>
+        app.log.warn({ meta }, m),
+      error: (m: string, meta?: Record<string, unknown>) =>
+        app.log.error({ meta }, m),
+    },
+    feed: feedDeps,
+    prefs: prefsDeps,
+    pushSubs: pushSubsDeps,
+    ledger: ledgerDeps,
+    care,
+    identity,
+    medicine,
+    push: {
+      sendPush: (sub, payload, opts) =>
+        pushProvider.sendPush(sub, payload, opts),
+    },
+    email,
+  };
   const consumer = deps.startWorkers
     ? await startNotificationConsumer({
         service: deps.notificationQueryable,
         broker: deps.brokerQueryable,
         brokerDsn: deps.brokerDsn,
-        dispatch: (event) => dispatchEvent({ db: deps.db, metrics }, event),
+        dispatch: (event) => dispatchEvent(consumerDeps, event),
         logger: workerLogger,
       })
     : undefined;
+
+  const jobs = registerJobs({
+    start: deps.startWorkers !== false,
+    metrics,
+    onError: (msg, meta) => {
+      if (config.sentryDsn) {
+        Sentry.captureMessage(msg, { level: "error", extra: meta });
+      }
+    },
+    logger: {
+      warn: (m, meta) => app.log.warn({ meta }, m),
+    },
+    runners: {
+      "reminder-email-tick": (now) => reminderTickRunOnce(now),
+      "feed-retention": (now) =>
+        runFeedRetention({ feed: feedDeps, ledger: ledgerDeps }, now),
+      "push-orphan-purge": () =>
+        runPushOrphanPurge({
+          pushSubs: pushSubsDeps,
+          resolveUser: (userId) => identity.getUser(userId),
+          metrics,
+          logger: {
+            warn: (m, meta) => app.log.warn({ meta }, m),
+          },
+        }),
+      "broker-watchdog": (now) =>
+        runBrokerWatchdog(
+          {
+            broker: deps.brokerQueryable,
+            metrics,
+            onAlert: (msg, meta) => {
+              if (config.sentryDsn) {
+                Sentry.captureMessage(msg, { level: "warning", extra: meta });
+              }
+            },
+            logger: {
+              warn: (m, meta) => app.log.warn({ meta }, m),
+            },
+          },
+          now,
+        ),
+    },
+  });
 
   return {
     app,
     db: deps.db,
     metrics,
     consumer,
+    jobs,
+    jobRunOnce: (job, now) => jobs.runOnce(job, now),
     reminderTickRunOnce,
     identityDirectory: identity,
     close: async () => {
+      jobs.stop();
       if (consumer) await consumer.stop();
       await app.close();
     },

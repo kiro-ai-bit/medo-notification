@@ -4,16 +4,29 @@ import type { DueDoseDto } from "@kiro-ai-bit/contracts";
 import type { MedicineDisplayDto } from "@infrastructure/MedicineClient/index.js";
 import type { DirectoryUser } from "@infrastructure/IdentityClient/index.js";
 import type { CareLinkRef } from "@infrastructure/CareClient/index.js";
-import type { PushSubscriptionRow } from "@infrastructure/Persistence/schema/index.js";
 import type { PushSubscriptionDeps } from "@core/PushSubscription/pushSubscription.js";
 import type { LedgerDeps } from "@core/DeliveryLedger/ledger.js";
 import {
   hasReminderSend,
   recordReminderSend,
+  nextEmailSeq,
+  hasEmailSend,
+  recordEmailSend,
 } from "@core/DeliveryLedger/ledger.js";
-import { deleteById, listActiveForUser } from "@core/PushSubscription/pushSubscription.js";
+import { deleteById } from "@core/PushSubscription/pushSubscription.js";
 import { DependencyError } from "@core/errors.js";
 import { PeerUnavailableError } from "@infrastructure/Clients/http.js";
+import {
+  resolveRecipientSet,
+  RecipientResolutionError,
+  type Recipient,
+  type RecipientSet,
+} from "@application/Shared/recipients.js";
+import {
+  doseFallbackT1Email,
+  doseFallbackT2Email,
+} from "@infrastructure/EmailProviderClient/templates.js";
+import type { EmailSender } from "@infrastructure/EmailProviderClient/index.js";
 import {
   buildReminderPayload,
   type PushPayload,
@@ -45,6 +58,8 @@ export interface PushProviderLike {
   optionsFor: (doseId: string, windowClass: DueWindow) => PushSendOptions;
 }
 
+export type EmailProviderLike = EmailSender;
+
 export interface ReminderEngineDeps {
   scheduleDose: ScheduleDoseClientLike;
   care: CareClientLike;
@@ -53,6 +68,7 @@ export interface ReminderEngineDeps {
   pushSubs: PushSubscriptionDeps;
   ledger: LedgerDeps;
   push: PushProviderLike;
+  email: EmailProviderLike;
   metrics?: Metrics;
   logger?: {
     warn: (msg: string, meta?: Record<string, unknown>) => void;
@@ -71,71 +87,13 @@ export interface TickReport {
   errors: number;
 }
 
-export class RecipientResolutionError extends Error {}
-
-interface Recipient {
-  userId: string;
-  role: "patient" | "caregiver";
-  email: string | null;
-  subscriptions: PushSubscriptionRow[];
-}
-
-interface RecipientSet {
-  patient: Recipient | null;
-  caregivers: Recipient[];
-}
+export { RecipientResolutionError };
 
 const CAREGIVER_PUSH_WINDOWS: ReadonlySet<DueWindow> = new Set([
   "late",
   "hourly",
   "missed-lock",
 ]);
-
-async function resolveMember(
-  deps: ReminderEngineDeps,
-  userId: string,
-  role: "patient" | "caregiver",
-): Promise<Recipient> {
-  let email: string | null = null;
-  try {
-    const u = await deps.identity.getUser(userId);
-    email = u.email ?? null;
-  } catch (e) {
-    // directory failure → email-unresolvable; push still proceeds (§8.2)
-    if (!(e instanceof DependencyError) && !(e instanceof PeerUnavailableError)) {
-      throw e;
-    }
-  }
-  let subscriptions: PushSubscriptionRow[];
-  try {
-    subscriptions = await listActiveForUser(deps.pushSubs, userId);
-  } catch (e) {
-    throw new RecipientResolutionError(
-      e instanceof Error ? e.message : "subscriptions unavailable",
-    );
-  }
-  return { userId, role, email, subscriptions };
-}
-
-async function resolveRecipients(
-  deps: ReminderEngineDeps,
-  patientId: string,
-): Promise<RecipientSet> {
-  let links: CareLinkRef[];
-  try {
-    links = await deps.care.listActiveLinks(patientId);
-  } catch (e) {
-    throw new RecipientResolutionError(
-      e instanceof Error ? e.message : "care links unavailable",
-    );
-  }
-  const patient = await resolveMember(deps, patientId, "patient");
-  const caregivers: Recipient[] = [];
-  for (const l of links) {
-    caregivers.push(await resolveMember(deps, l.caregiverId, "caregiver"));
-  }
-  return { patient, caregivers };
-}
 
 async function fanOutPush(
   deps: ReminderEngineDeps,
@@ -191,8 +149,69 @@ async function fanOutPush(
   }
 }
 
-// reminder-email-tick orchestration (§8.1). Email fallback eval is added by
-// ticket 21 (email provider client does not exist yet).
+// §8.5 — email fallback: late→seq1, missed-lock→seq2; patient + ALL
+// caregivers (non-mutable, no pref check); max 2/dose ledger-enforced.
+async function evaluateEmailFallback(
+  deps: ReminderEngineDeps,
+  dose: DueDoseDto,
+  recipients: RecipientSet,
+  windowClass: DueWindow,
+  medicine: MedicineDisplayDto,
+  now: Date,
+  report: TickReport,
+): Promise<void> {
+  const emailSeq =
+    windowClass === "late" ? 1 : windowClass === "missed-lock" ? 2 : null;
+  if (emailSeq === null) return;
+  const targets: Recipient[] = [];
+  if (recipients.patient) targets.push(recipients.patient);
+  targets.push(...recipients.caregivers);
+  const date = dose.localDate;
+  for (const r of targets) {
+    if (!r.email) continue;
+    if ((await nextEmailSeq(deps.ledger, dose.doseId, r.userId)) >= emailSeq) {
+      continue;
+    }
+    const key = {
+      doseId: dose.doseId,
+      emailSeq: emailSeq as 1 | 2,
+      recipientUserId: r.userId,
+      channel: "email" as const,
+    };
+    if (await hasEmailSend(deps.ledger, key)) continue;
+    const rendered =
+      emailSeq === 1
+        ? doseFallbackT1Email({
+            displayName: r.displayName,
+            medicineName: medicine.displayName,
+            doseTime: dose.doseTime,
+            date,
+          })
+        : doseFallbackT2Email({
+            displayName: r.displayName,
+            medicineName: medicine.displayName,
+            date,
+          });
+    const result = await deps.email.sendEmail({
+      to: r.email,
+      kind: emailSeq === 1 ? "fallback1" : "fallback2",
+      ...rendered,
+    });
+    if (result.sent) {
+      await recordEmailSend(deps.ledger, key, now);
+      report.emailsSent += 1;
+    } else {
+      report.errors += 1;
+      deps.logger?.warn("fallback email send failed — fail-open", {
+        doseId: dose.doseId,
+        userId: r.userId,
+        error: result.error,
+      });
+    }
+  }
+}
+
+// reminder-email-tick orchestration (§8.1) + email fallback (§8.5).
 export function createReminderEngine(deps: ReminderEngineDeps) {
   return {
     async runReminderTick(now: Date): Promise<TickReport> {
@@ -240,14 +259,20 @@ export function createReminderEngine(deps: ReminderEngineDeps) {
             continue;
           }
           try {
-            const recipients = await resolveRecipients(
-              deps,
-              d.patientId,
-            );
+            const recipients = await resolveRecipientSet(deps, d.patientId);
             const medicine = await deps.medicine.getMedicineDisplay(
               d.medicineId,
             );
             await fanOutPush(
+              deps,
+              d,
+              recipients,
+              windowClass,
+              medicine,
+              now,
+              report,
+            );
+            await evaluateEmailFallback(
               deps,
               d,
               recipients,
@@ -263,11 +288,14 @@ export function createReminderEngine(deps: ReminderEngineDeps) {
               e instanceof PeerUnavailableError
             ) {
               report.skipped += 1;
-              deps.logger?.warn("dose skipped — recipient/medicine resolution failed", {
-                doseId: d.doseId,
-                window: windowClass,
-                error: e instanceof Error ? e.message : "unknown",
-              });
+              deps.logger?.warn(
+                "dose skipped — recipient/medicine resolution failed",
+                {
+                  doseId: d.doseId,
+                  window: windowClass,
+                  error: e instanceof Error ? e.message : "unknown",
+                },
+              );
             } else {
               throw e;
             }

@@ -121,6 +121,14 @@ export async function markAllRead(
   return { marked };
 }
 
+// feed-retention job — 90d unread / 30d-after-read (FR-NTF-024).
+export async function purgeExpiredFeed(
+  deps: FeedDeps,
+  now: Date,
+): Promise<{ deleted: number }> {
+  return { deleted: await deps.feedRows.purgeExpired(deps.db, now) };
+}
+
 // Called by app-event-consumer reactions only — WebAPI never writes feed rows.
 export async function insertFeedRow(
   deps: FeedDeps,

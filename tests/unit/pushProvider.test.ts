@@ -45,7 +45,11 @@ describe("buildReminderPayload", () => {
   it("composes themed payload with /today?dose= url (LD-NOT-18)", () => {
     const p = buildReminderPayload(
       DOSE,
-      { medicineId: DOSE.medicineId, displayName: "Amoxicillin", dosage: "500mg" },
+      {
+        medicineId: DOSE.medicineId,
+        displayName: "Amoxicillin",
+        dosage: "500mg",
+      },
       "on-time",
     );
     expect(p.title).toBe("Take Amoxicillin 500mg");
@@ -96,7 +100,11 @@ describe("sendPush", () => {
       SUB,
       buildReminderPayload(
         DOSE,
-        { medicineId: DOSE.medicineId, displayName: "Amoxicillin", dosage: "500mg" },
+        {
+          medicineId: DOSE.medicineId,
+          displayName: "Amoxicillin",
+          dosage: "500mg",
+        },
         "on-time",
       ),
       sendOptionsFor(DOSE.doseId, "on-time"),
@@ -113,11 +121,15 @@ describe("sendPush", () => {
       const client = makeClient(send);
       const r = await client.sendPush(
         SUB,
-        buildReminderPayload(DOSE, {
-          medicineId: DOSE.medicineId,
-          displayName: "X",
-          dosage: "1",
-        }, "on-time"),
+        buildReminderPayload(
+          DOSE,
+          {
+            medicineId: DOSE.medicineId,
+            displayName: "X",
+            dosage: "1",
+          },
+          "on-time",
+        ),
         sendOptionsFor(DOSE.doseId, "on-time"),
       );
       expect(r).toEqual({ status: "prune" });
@@ -135,28 +147,39 @@ describe("sendPush", () => {
       (
         await makeClient(mismatch).sendPush(
           SUB,
-          buildReminderPayload(DOSE, {
-            medicineId: DOSE.medicineId,
-            displayName: "X",
-            dosage: "1",
-          }, "on-time"),
+          buildReminderPayload(
+            DOSE,
+            {
+              medicineId: DOSE.medicineId,
+              displayName: "X",
+              dosage: "1",
+            },
+            "on-time",
+          ),
           sendOptionsFor(DOSE.doseId, "on-time"),
         )
       ).status,
     ).toBe("prune");
 
     const other403 = vi.fn().mockRejectedValue(
-      Object.assign(new Error("forbidden"), { statusCode: 403, body: "nope" }),
+      Object.assign(new Error("forbidden"), {
+        statusCode: 403,
+        body: "nope",
+      }),
     );
     expect(
       (
         await makeClient(other403).sendPush(
           SUB,
-          buildReminderPayload(DOSE, {
-            medicineId: DOSE.medicineId,
-            displayName: "X",
-            dosage: "1",
-          }, "on-time"),
+          buildReminderPayload(
+            DOSE,
+            {
+              medicineId: DOSE.medicineId,
+              displayName: "X",
+              dosage: "1",
+            },
+            "on-time",
+          ),
           sendOptionsFor(DOSE.doseId, "on-time"),
         )
       ).status,
@@ -168,11 +191,15 @@ describe("sendPush", () => {
     const client = makeClient(send);
     const r = await client.sendPush(
       { ...SUB, endpoint: "https://evil.example.com/push/1" },
-      buildReminderPayload(DOSE, {
-        medicineId: DOSE.medicineId,
-        displayName: "X",
-        dosage: "1",
-      }, "on-time"),
+      buildReminderPayload(
+        DOSE,
+        {
+          medicineId: DOSE.medicineId,
+          displayName: "X",
+          dosage: "1",
+        },
+        "on-time",
+      ),
       sendOptionsFor(DOSE.doseId, "on-time"),
     );
     expect(r).toEqual({ status: "error" });
@@ -182,9 +209,7 @@ describe("sendPush", () => {
   it("retries 429/5xx bounded then retryExhausted", async () => {
     const send = vi
       .fn()
-      .mockRejectedValue(
-        Object.assign(new Error("busy"), { statusCode: 429 }),
-      );
+      .mockRejectedValue(Object.assign(new Error("busy"), { statusCode: 429 }));
     const client = createPushProviderClient({
       vapid: { publicKey: "p", privateKey: "k", subject: "mailto:t@e.com" },
       allowlist: ALLOWLIST,
@@ -193,11 +218,15 @@ describe("sendPush", () => {
     });
     const r = await client.sendPush(
       SUB,
-      buildReminderPayload(DOSE, {
-        medicineId: DOSE.medicineId,
-        displayName: "X",
-        dosage: "1",
-      }, "on-time"),
+      buildReminderPayload(
+        DOSE,
+        {
+          medicineId: DOSE.medicineId,
+          displayName: "X",
+          dosage: "1",
+        },
+        "on-time",
+      ),
       sendOptionsFor(DOSE.doseId, "on-time"),
     );
     expect(r).toEqual({ status: "retryExhausted" });
@@ -219,11 +248,15 @@ describe("sendPush", () => {
     });
     const r = await client.sendPush(
       SUB,
-      buildReminderPayload(DOSE, {
-        medicineId: DOSE.medicineId,
-        displayName: "X",
-        dosage: "1",
-      }, "on-time"),
+      buildReminderPayload(
+        DOSE,
+        {
+          medicineId: DOSE.medicineId,
+          displayName: "X",
+          dosage: "1",
+        },
+        "on-time",
+      ),
       sendOptionsFor(DOSE.doseId, "on-time"),
     );
     expect(r).toEqual({ status: "ok" });

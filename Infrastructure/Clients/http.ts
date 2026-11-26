@@ -7,6 +7,15 @@ export class PeerUnavailableError extends Error {
   }
 }
 
+// Distinct 404 — lets callers (e.g. orphan purge) tell "user gone" from
+// "peer down"; still instanceof PeerUnavailableError for fail-safe skips.
+export class PeerNotFoundError extends PeerUnavailableError {
+  constructor(message: string) {
+    super(message);
+    this.name = "PeerNotFoundError";
+  }
+}
+
 export interface JsonClientConfig {
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
@@ -48,6 +57,9 @@ export async function getJson<T>(
         const msg = `${opts.label} HTTP ${res.status}`;
         lastError = new Error(msg);
         // Permanent 4xx (except 429) — no retry budget spent.
+        if (res.status === 404) {
+          throw new PeerNotFoundError(msg);
+        }
         if (res.status >= 400 && res.status < 500 && res.status !== 429) {
           throw new PeerUnavailableError(msg);
         }

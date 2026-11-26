@@ -9,7 +9,7 @@ export interface PushPayload {
   title: string;
   body: string;
   tag: string;
-  data: { doseId: string; url: string };
+  data: { doseId?: string; url: string };
 }
 
 export interface PushSendOptions {
@@ -32,7 +32,11 @@ export type PushSubscriptionLike = Pick<
 export type SendNotificationFn = (
   sub: { endpoint: string; keys: { p256dh: string; auth: string } },
   payload: string,
-  options: { TTL: number; urgency?: "high" | "normal" | "low" | "very-low"; topic?: string },
+  options: {
+    TTL: number;
+    urgency?: "high" | "normal" | "low" | "very-low";
+    topic?: string;
+  },
 ) => Promise<unknown>;
 
 const MAX_PAYLOAD_BYTES = 4096;
@@ -55,7 +59,11 @@ export function sendOptionsFor(
   windowClass: DueWindow,
 ): PushSendOptions {
   const o = WINDOW_OPTS[windowClass];
-  return { ttl: o.ttl, urgency: o.urgency, topic: `dose-${doseId}-${o.suffix}` };
+  return {
+    ttl: o.ttl,
+    urgency: o.urgency,
+    topic: `dose-${doseId}-${o.suffix}`,
+  };
 }
 
 const WINDOW_LABEL: Record<DueWindow, string> = {
@@ -152,7 +160,10 @@ export function createPushProviderClient(cfg: PushProviderConfig) {
       for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
         try {
           await sender(
-            { endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } },
+            {
+              endpoint: sub.endpoint,
+              keys: { p256dh: sub.p256dh, auth: sub.auth },
+            },
             body,
             { TTL: opts.ttl, urgency: opts.urgency, topic: opts.topic },
           );
@@ -160,7 +171,9 @@ export function createPushProviderClient(cfg: PushProviderConfig) {
         } catch (err) {
           if (isPruneStatus(err)) return { status: "prune" };
           if (!isRetryable(err) || attempt === MAX_ATTEMPTS) {
-            return isRetryable(err) ? { status: "retryExhausted" } : { status: "error" };
+            return isRetryable(err)
+              ? { status: "retryExhausted" }
+              : { status: "error" };
           }
           const wait = retryAfterMs(err);
           if (Date.now() - start + wait > RETRY_BUDGET_MS) {

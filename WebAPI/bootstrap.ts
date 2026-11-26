@@ -1,0 +1,227 @@
+import Fastify, { type FastifyInstance } from "fastify";
+import { randomUUID } from "node:crypto";
+import { z } from "zod";
+import * as Sentry from "@sentry/node";
+import {
+  rateLimitPlugin,
+  type RateLimitOptions,
+} from "@kiro-ai-bit/rate-limit";
+import {
+  serializerCompiler,
+  validatorCompiler,
+  type ZodTypeProvider,
+} from "fastify-type-provider-zod";
+import type { JWK } from "jose";
+import type { Db } from "@infrastructure/Persistence/db.js";
+import type { Queryable } from "@kiro-ai-bit/eventing";
+import type { ConsumerHandle } from "@kiro-ai-bit/eventing";
+import {
+  ensureNotificationEventing,
+  startNotificationConsumer,
+} from "@infrastructure/Eventing/index.js";
+import { dispatchEvent } from "@application/EventConsumer/dispatchEvent.js";
+import { createJwksCache } from "@infrastructure/AuthzClient/jwks.js";
+import {
+  createFeedRowsRepo,
+  createPrefsRepo,
+  createPushSubsRepo,
+} from "@infrastructure/Persistence/repositories.js";
+import { registerErrorHandler } from "./Middleware/errors.js";
+import { registerAuthn } from "./Middleware/authn.js";
+import {
+  createMetrics,
+  registerRedHook,
+  type MetricsImpl,
+} from "./Middleware/metrics.js";
+import { registerFeedRoutes } from "./Public/feed.js";
+import { registerPrefsRoutes } from "./Public/prefs.js";
+import { registerPushRoutes } from "./Public/push.js";
+import { registerPlatformRoutes } from "./Platform/routes.js";
+
+const envSchema = z.object({
+  DATABASE_URL: z.string().min(1),
+  BROKER_DATABASE_URL: z.string().min(1),
+  SERVICE_PUBLIC_KEYS: z.string().min(1),
+  SERVICE_PRIVATE_KEY: z.string().min(1),
+  IDENTITY_JWKS_URL: z.string().min(1),
+  CARE_BASE_URL: z.string().url(),
+  MEDICINE_BASE_URL: z.string().url(),
+  SCHEDULE_DOSE_BASE_URL: z.string().url(),
+  VAPID_PUBLIC_KEY: z.string().min(1),
+  VAPID_PRIVATE_KEY: z.string().min(1),
+  VAPID_SUBJECT: z.string().min(1),
+  RESEND_API_KEY: z.string().min(1),
+  EMAIL_FROM: z.string().default("Medo <notifications@notify.simmaps.com>"),
+  PUSH_ENDPOINT_ALLOWLIST: z.string().default(""),
+  DIRECTORY_CACHE_TTL_MS: z.coerce.number().int().positive().optional(),
+  SENTRY_DSN: z.string().optional().default(""),
+  PORT: z.coerce.number().int().positive().default(3005),
+  LOG_LEVEL: z.string().default("info"),
+  NODE_ENV: z
+    .enum(["development", "production", "test"])
+    .default("development"),
+});
+
+export interface AppConfig {
+  port: number;
+  nodeEnv: string;
+  logLevel: string;
+  databaseUrl: string;
+  brokerDatabaseUrl: string;
+  servicePublicKeys: Record<string, JWK[]>;
+  servicePrivateKey: JWK;
+  identityJwksUrl: string;
+  careBaseUrl: string;
+  medicineBaseUrl: string;
+  scheduleDoseBaseUrl: string;
+  vapidPublicKey: string;
+  vapidPrivateKey: string;
+  vapidSubject: string;
+  resendApiKey: string;
+  emailFrom: string;
+  pushEndpointAllowlist: string[];
+  directoryCacheTtlMs: number;
+  sentryDsn: string;
+}
+
+export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
+  const e = envSchema.parse(env);
+  return {
+    port: e.PORT,
+    nodeEnv: e.NODE_ENV,
+    logLevel: e.LOG_LEVEL,
+    databaseUrl: e.DATABASE_URL,
+    brokerDatabaseUrl: e.BROKER_DATABASE_URL,
+    servicePublicKeys: JSON.parse(e.SERVICE_PUBLIC_KEYS) as Record<
+      string,
+      JWK[]
+    >,
+    servicePrivateKey: JSON.parse(e.SERVICE_PRIVATE_KEY) as JWK,
+    identityJwksUrl: e.IDENTITY_JWKS_URL,
+    careBaseUrl: e.CARE_BASE_URL,
+    medicineBaseUrl: e.MEDICINE_BASE_URL,
+    scheduleDoseBaseUrl: e.SCHEDULE_DOSE_BASE_URL,
+    vapidPublicKey: e.VAPID_PUBLIC_KEY,
+    vapidPrivateKey: e.VAPID_PRIVATE_KEY,
+    vapidSubject: e.VAPID_SUBJECT,
+    resendApiKey: e.RESEND_API_KEY,
+    emailFrom: e.EMAIL_FROM,
+    pushEndpointAllowlist: e.PUSH_ENDPOINT_ALLOWLIST.split(",")
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0),
+    directoryCacheTtlMs: e.DIRECTORY_CACHE_TTL_MS ?? 60_000,
+    sentryDsn: e.SENTRY_DSN,
+  };
+}
+
+export interface AppDeps {
+  config: AppConfig;
+  db: Db;
+  notificationQueryable: Queryable;
+  brokerQueryable: Queryable;
+  brokerDsn?: string;
+  rateLimitOptions?: RateLimitOptions;
+  startWorkers?: boolean;
+  fetchImpl?: typeof fetch;
+}
+
+export interface BuiltApp {
+  app: FastifyInstance;
+  db: Db;
+  metrics: MetricsImpl;
+  consumer?: ConsumerHandle;
+  close: () => Promise<void>;
+}
+
+export async function buildApp(deps: AppDeps): Promise<BuiltApp> {
+  const { config } = deps;
+  if (config.sentryDsn) {
+    Sentry.init({ dsn: config.sentryDsn, environment: config.nodeEnv });
+  }
+
+  const app = Fastify({
+    logger: { level: config.logLevel },
+    trustProxy: true,
+    genReqId: (req) => {
+      const h = req.headers["x-request-id"];
+      return typeof h === "string" && h.length > 0 ? h : randomUUID();
+    },
+  }).withTypeProvider<ZodTypeProvider>();
+  app.setValidatorCompiler(validatorCompiler);
+  app.setSerializerCompiler(serializerCompiler);
+  app.addHook("onSend", async (request, reply) => {
+    reply.header("x-request-id", String(request.id));
+  });
+
+  registerErrorHandler(app);
+
+  const metrics = createMetrics();
+  registerRedHook(app, metrics);
+
+  const jwks = createJwksCache({
+    jwksUrl: config.identityJwksUrl,
+    fetchImpl: deps.fetchImpl,
+  });
+
+  // user-JWT authN only — no inbound service-JWT surface except platform routes
+  registerAuthn(app, {
+    jwks,
+    userIssuer: "medo-identity",
+    userAudience: "medo",
+    servicePublicKeys: config.servicePublicKeys,
+    serviceAudience: "medo-notification",
+  });
+  await app.register(rateLimitPlugin, deps.rateLimitOptions ?? {});
+
+  const feedRows = createFeedRowsRepo();
+  const prefs = createPrefsRepo();
+  const pushSubs = createPushSubsRepo();
+
+  registerFeedRoutes(app, { db: deps.db, feedRows, metrics });
+  registerPrefsRoutes(app, { db: deps.db, prefs, metrics });
+  registerPushRoutes(app, {
+    db: deps.db,
+    pushSubs,
+    allowlist: config.pushEndpointAllowlist,
+    metrics,
+    vapidPublicKey: config.vapidPublicKey,
+  });
+  registerPlatformRoutes(app, {
+    db: deps.db,
+    broker: deps.brokerQueryable,
+    metrics,
+  });
+
+  await ensureNotificationEventing({
+    service: deps.notificationQueryable,
+    broker: deps.brokerQueryable,
+  });
+
+  // Outbound service-JWT minter + ledger/dedup repos are instantiated by the
+  // reminder engine / event reactions in tickets 20/21.
+
+  const workerLogger = {
+    error: (m: string, meta?: Record<string, unknown>) =>
+      app.log.error({ meta }, m),
+  };
+  const consumer = deps.startWorkers
+    ? await startNotificationConsumer({
+        service: deps.notificationQueryable,
+        broker: deps.brokerQueryable,
+        brokerDsn: deps.brokerDsn,
+        dispatch: (event) => dispatchEvent({ db: deps.db, metrics }, event),
+        logger: workerLogger,
+      })
+    : undefined;
+
+  return {
+    app,
+    db: deps.db,
+    metrics,
+    consumer,
+    close: async () => {
+      if (consumer) await consumer.stop();
+      await app.close();
+    },
+  };
+}
